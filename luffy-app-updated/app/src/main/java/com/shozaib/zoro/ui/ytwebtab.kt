@@ -268,27 +268,45 @@ object YtWebHolder {
         instance?.post { instance?.evaluateJavascript(js, null) }
     }
 
-    fun togglePlayPause() {
-        val js =
-            "(function(){var b=document.querySelector('#play-pause-button,.play-pause-button,button[aria-label=\"Play\"],button[aria-label=\"Pause\"]');if(b){b.click();return;}var m=document.querySelector('video,audio');if(m){if(m.paused)m.play();else m.pause();}})();"
+    private fun run(js: String) {
         instance?.post { instance?.evaluateJavascript(js, null) }
     }
 
-    fun nextTrack() {
-        val js =
-            "(function(){var b=document.querySelector('.next-button,button[aria-label*=\"Next\"]');if(b)b.click();})();"
-        instance?.post { instance?.evaluateJavascript(js, null) }
-    }
+    fun togglePlayPause() =
+        run("(function(){var v=document.querySelector('video');if(v){if(v.paused){v.play();}else{v.pause();}}})();")
 
-    fun previousTrack() {
-        val js =
-            "(function(){var b=document.querySelector('.previous-button,button[aria-label*=\"Previous\"]');if(b)b.click();})();"
-        instance?.post { instance?.evaluateJavascript(js, null) }
-    }
+    fun play() = run("(function(){var v=document.querySelector('video');if(v){v.play();}})();")
 
-    fun pause() {
-        val js = "(function(){var m=document.querySelector('video,audio');if(m&&!m.paused)m.pause();})();"
-        instance?.post { instance?.evaluateJavascript(js, null) }
+    fun pause() = run("(function(){var v=document.querySelector('video');if(v){v.pause();}})();")
+
+    fun seekTo(seconds: Double) =
+        run("(function(){var v=document.querySelector('video');if(v){v.currentTime=$seconds;}})();")
+
+    fun nextTrack() = skip("nextVideo", "Next", ".next-button")
+
+    fun previousTrack() = skip("previousVideo", "Previous", ".previous-button")
+
+    private fun skip(method: String, label: String, css: String) = run(
+        "(function(){var p=document.getElementById('movie_player');" +
+            "if(p&&p.$method){p.$method();return;}" +
+            "var b=document.querySelector('$css,[aria-label*=$label]');if(b){b.click();}})();",
+    )
+
+    /** Returns a JSON array [paused, position, duration, title, artist], or "null". */
+    fun readState(onResult: (String) -> Unit) {
+        val js = """
+            (function(){
+              var v=document.querySelector('video');
+              if(!v||!v.currentSrc) return null;
+              var m=navigator.mediaSession&&navigator.mediaSession.metadata;
+              var t=document.querySelector('ytmusic-player-bar .title');
+              var a=document.querySelector('ytmusic-player-bar .byline');
+              return [v.paused,v.currentTime,v.duration,
+                (m&&m.title)||(t&&t.textContent)||document.title,
+                (m&&m.artist)||(a&&a.textContent)||''];
+            })();
+        """.trimIndent()
+        instance?.post { instance?.evaluateJavascript(js) { onResult(it) } }
     }
 
     fun release() {
@@ -489,25 +507,4 @@ fun PoweredByFooter(modifier: Modifier = Modifier) {
         letterSpacing = 0.8.sp,
         modifier = modifier.padding(vertical = 8.dp),
     )
-}
-
-fun openBraveCustomTab(context: Context) {
-    val uri = Uri.parse(YT_MUSIC_URL)
-    val colorParams = CustomTabColorSchemeParams.Builder()
-        .setToolbarColor(android.graphics.Color.parseColor("#05070D"))
-        .setNavigationBarColor(android.graphics.Color.parseColor("#05070D"))
-        .build()
-
-    val customTabsIntent = CustomTabsIntent.Builder()
-        .setDefaultColorSchemeParams(colorParams)
-        .setShowTitle(true)
-        .setUrlBarHidingEnabled(true)
-        .build()
-
-    customTabsIntent.intent.setPackage(BRAVE_PACKAGE)
-    try {
-        customTabsIntent.launchUrl(context, uri)
-    } catch (_: Exception) {
-        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
-    }
 }
