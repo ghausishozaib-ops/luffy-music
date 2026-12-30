@@ -11,7 +11,17 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import androidx.core.app.NotificationCompat
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import com.shozaib.zoro.MainActivity
 import com.shozaib.zoro.R
 import com.shozaib.zoro.ui.YtWebHolder
@@ -51,6 +61,26 @@ class WebAudioService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var session: MediaSession
+    private val handler = Handler(Looper.getMainLooper())
+    private var playing = false
+    private var title = "LUFFY · YT Music"
+    private var artist = ""
+    private var alive = false
+
+    private val poll = object : Runnable {
+        override fun run() {
+            YtWebHolder.readState { onState(it) }
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
+    // Pause when earphones are unplugged or Bluetooth disconnects.
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            YtWebHolder.pause()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -60,43 +90,110 @@ class WebAudioService : Service() {
             setReferenceCounted(false)
             acquire(6 * 60 * 60 * 1000L)
         }
+        session = MediaSession(this, "LuffyWeb").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() = YtWebHolder.play()
+                override fun onPause() = YtWebHolder.pause()
+                override fun onStop() = YtWebHolder.pause()
+                override fun onSkipToNext() = YtWebHolder.nextTrack()
+                override fun onSkipToPrevious() = YtWebHolder.previousTrack()
+                override fun onSeekTo(pos: Long) = YtWebHolder.seekTo(pos / 1000.0)
+            })
+            isActive = true
+        }
+        setPlaybackState(0L)
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        alive = true
+        handler.post(poll)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        goForeground()
         when (intent?.action) {
-            ACTION_PREV -> {
-                YtWebHolder.previousTrack()
-                updateNotification()
-            }
-            ACTION_TOGGLE -> {
-                YtWebHolder.togglePlayPause()
-                updateNotification()
-            }
-            ACTION_NEXT -> {
-                YtWebHolder.nextTrack()
-                updateNotification()
-            }
+            ACTION_PREV -> YtWebHolder.previousTrack()
+            ACTION_TOGGLE -> YtWebHolder.togglePlayPause()
+            ACTION_NEXT -> YtWebHolder.nextTrack()
             ACTION_STOP -> {
                 YtWebHolder.pause()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            else -> {
-                val notif = buildNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                } else {
-                    startForeground(NOTIF_ID, notif)
-                }
-            }
         }
         return START_STICKY
     }
 
-    private fun updateNotification() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification())
+    private fun goForeground() {
+        val notif = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun onState(json: String) {
+        if (!alive || json == "null") return
+        try {
+            val a = JSONArray(json)
+            val nowPlaying = !a.getBoolean(0)
+            val position = (a.optDouble(1, 0.0) * 1000).toLong()
+            val duration = (a.optDouble(2, 0.0) * 1000).toLong()
+            val newTitle = a.optString(3).trim()
+            val newArtist = a.optString(4).trim()
+            val changed = nowPlaying != playing || newTitle != title || newArtist != artist
+            playing = nowPlaying
+            title = newTitle
+            artist = newArtist
+            session.setMetadata(
+                MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, duration)
+                    .build(),
+            )
+            setPlaybackState(position)
+            if (changed) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIF_ID, buildNotification())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun setPlaybackState(position: Long) {
+        session.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE or
+                        PlaybackState.ACTION_SKIP_TO_NEXT or
+                        PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                        PlaybackState.ACTION_SEEK_TO or
+                        PlaybackState.ACTION_STOP,
+                )
+                .setState(
+                    if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    position,
+                    if (playing) 1f else 0f,
+                )
+                .build(),
+        )
+    }
+
+    private fun serviceAction(icon: Int, label: String, action: String, code: Int): Notification.Action {
+        val pending = PendingIntent.getService(
+            this, code,
+            Intent(this, WebAudioService::class.java).setAction(action),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return Notification.Action.Builder(Icon.createWithResource(this, icon), label, pending).build()
     }
 
     private fun buildNotification(): Notification {
@@ -105,40 +202,25 @@ class WebAudioService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val prevIntent = PendingIntent.getService(
-            this, 3,
-            Intent(this, WebAudioService::class.java).setAction(ACTION_PREV),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val toggleIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, WebAudioService::class.java).setAction(ACTION_TOGGLE),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val nextIntent = PendingIntent.getService(
-            this, 4,
-            Intent(this, WebAudioService::class.java).setAction(ACTION_NEXT),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val stopIntent = PendingIntent.getService(
-            this, 2,
-            Intent(this, WebAudioService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
+        val toggleIcon = if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("LUFFY · YT Music Web")
-            .setContentText("Background web playback active")
+            .setContentTitle(title)
+            .setContentText(artist)
             .setContentIntent(openIntent)
-            .setOngoing(true)
-            .setSilent(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .addAction(0, "Prev", prevIntent)
-            .addAction(0, "Play/Pause", toggleIntent)
-            .addAction(0, "Next", nextIntent)
-            .addAction(0, "Stop", stopIntent)
+            .setOngoing(playing)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(serviceAction(android.R.drawable.ic_media_previous, "Prev", ACTION_PREV, 3))
+            .addAction(serviceAction(toggleIcon, "Play/Pause", ACTION_TOGGLE, 1))
+            .addAction(serviceAction(android.R.drawable.ic_media_next, "Next", ACTION_NEXT, 4))
+            .addAction(serviceAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", ACTION_STOP, 2))
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2),
+            )
             .build()
     }
 
@@ -158,6 +240,10 @@ class WebAudioService : Service() {
     }
 
     override fun onDestroy() {
+        alive = false
+        handler.removeCallbacks(poll)
+        unregisterReceiver(noisyReceiver)
+        session.release()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         super.onDestroy()
